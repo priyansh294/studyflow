@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Trophy,
@@ -12,7 +12,8 @@ import {
   Timer,
   KeyRound,
 } from 'lucide-react';
-import { api } from '../api/client.js';
+import { supabase } from '../supabaseClient.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../components/Toast.jsx';
 import { Modal } from '../components/Modal.jsx';
 import { ProgressBar } from '../components/ProgressBar.jsx';
@@ -25,6 +26,39 @@ function getInitials(name) {
     .join('')
     .slice(0, 2)
     .toUpperCase();
+}
+
+function generateInviteCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `SF-${code}`;
+}
+
+function getDateRange(period, todayStr) {
+  if (period === 'all') return { startDate: null, endDate: null };
+  const d = new Date(`${todayStr}T00:00:00`);
+  const fmt = (dt) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+      dt.getDate()
+    ).padStart(2, '0')}`;
+
+  if (period === 'weekly') {
+    const day = d.getDay();
+    const diffToMon = day === 0 ? -6 : 1 - day;
+    const mon = new Date(d);
+    mon.setDate(d.getDate() + diffToMon);
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    return { startDate: fmt(mon), endDate: fmt(sun) };
+  }
+
+  // monthly
+  const first = new Date(d.getFullYear(), d.getMonth(), 1);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+  return { startDate: fmt(first), endDate: fmt(last) };
 }
 
 function RankBadge({ rank }) {
@@ -57,6 +91,7 @@ function RankBadge({ rank }) {
 }
 
 export function FriendsPage() {
+  const { user } = useAuth();
   const { toast } = useToast();
   const today = getTodayISO();
 
@@ -80,23 +115,81 @@ export function FriendsPage() {
   const [copiedCode, setCopiedCode] = useState('');
 
   const loadMeta = useCallback(async () => {
+    if (!user?.id) return;
     try {
-      const [frRes, rmRes] = await Promise.all([
-        api.get('/friends/list'),
-        api.get('/friends/rooms'),
-      ]);
-      setFriends(frRes.friends || []);
-      setRooms(rmRes.rooms || []);
-      setSelectedRoomId((prev) => {
-        if (prev && rmRes.rooms?.some((r) => r.id === prev)) return prev;
-        return rmRes.rooms?.[0]?.id || null;
-      });
+      // 1. Load friendships
+      const { data: fRows, error: fErr } = await supabase
+        .from('friendships')
+        .select('id, user_id, friend_id')
+        .or(`user_id.eq.${user.id},friend_id.eq.${user.id}`);
+      if (fErr) throw fErr;
+
+      const friendUserIds = Array.from(
+        new Set(
+          (fRows || []).map((r) => (r.user_id === user.id ? r.friend_id : r.user_id))
+        )
+      );
+
+      let friendList = [];
+      if (friendUserIds.length > 0) {
+        const { data: stats } = await supabase.rpc('get_leaderboard_stats', {
+          user_ids: friendUserIds,
+          start_date: null,
+          end_date: null,
+        });
+        const nameMap = Object.fromEntries((stats || []).map((s) => [s.user_id, s.name]));
+        friendList = friendUserIds.map((fid) => ({
+          id: fid,
+          name: nameMap[fid] || 'Friend',
+        }));
+      }
+      setFriends(friendList);
+
+      // 2. Load rooms user is a member of
+      const { data: memberRows, error: mErr } = await supabase
+        .from('study_room_members')
+        .select('room_id')
+        .eq('user_id', user.id);
+      if (mErr) throw mErr;
+
+      const roomIds = (memberRows || []).map((m) => m.room_id);
+      if (roomIds.length === 0) {
+        setRooms([]);
+        setSelectedRoomId(null);
+      } else {
+        const { data: roomRows, error: rErr } = await supabase
+          .from('study_rooms')
+          .select('id, name, invite_code, owner_id')
+          .in('id', roomIds);
+        if (rErr) throw rErr;
+
+        const { data: allMembers } = await supabase
+          .from('study_room_members')
+          .select('room_id, user_id')
+          .in('room_id', roomIds);
+
+        const enriched = (roomRows || []).map((r) => {
+          const members = (allMembers || []).filter((m) => m.room_id === r.id);
+          return {
+            ...r,
+            isOwner: r.owner_id === user.id,
+            member_count: members.length,
+            member_ids: members.map((m) => m.user_id),
+          };
+        });
+        setRooms(enriched);
+        setSelectedRoomId((prev) => {
+          if (prev && enriched.some((r) => r.id === prev)) return prev;
+          return enriched[0]?.id || null;
+        });
+      }
     } catch (err) {
       toast(err.message || 'Failed to load friends and rooms', 'error');
     }
-  }, [toast]);
+  }, [user?.id, toast]);
 
   const loadLeaderboard = useCallback(async () => {
+    if (!user?.id) return;
     if (scope === 'room' && !selectedRoomId) {
       setLeaderboard(null);
       setLoading(false);
@@ -104,18 +197,47 @@ export function FriendsPage() {
     }
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ period, scope, date: today });
-      if (scope === 'room' && selectedRoomId) {
-        qs.set('roomId', String(selectedRoomId));
-      }
-      const res = await api.get(`/friends/leaderboard?${qs.toString()}`);
-      setLeaderboard(res);
+      const currentRoom =
+        scope === 'room' ? rooms.find((r) => r.id === selectedRoomId) : null;
+      const targetUserIds =
+        scope === 'room' && currentRoom
+          ? Array.from(new Set([user.id, ...(currentRoom.member_ids || [])]))
+          : Array.from(new Set([user.id, ...friends.map((f) => f.id)]));
+
+      const { startDate, endDate } = getDateRange(period, today);
+      const { data: stats, error } = await supabase.rpc('get_leaderboard_stats', {
+        user_ids: targetUserIds,
+        start_date: startDate,
+        end_date: endDate,
+      });
+      if (error) throw error;
+
+      const sorted = (stats || [])
+        .map((s) => ({
+          userId: s.user_id,
+          name: s.name || 'Student',
+          totalHours: Number(s.total_hours || 0),
+          tasksCompleted: Number(s.tasks_completed || 0),
+          focusSessions: Number(s.focus_sessions || 0),
+          isCurrentUser: s.user_id === user.id,
+        }))
+        .sort((a, b) => b.totalHours - a.totalHours);
+
+      const maxHours = sorted[0]?.totalHours || 0;
+      const entries = sorted.map((entry, idx) => ({
+        ...entry,
+        rank: idx + 1,
+        progressPct: maxHours > 0 ? Math.round((entry.totalHours / maxHours) * 100) : 0,
+        gapToLeader: Number((maxHours - entry.totalHours).toFixed(1)),
+      }));
+
+      setLeaderboard({ room: currentRoom, entries });
     } catch (err) {
       toast(err.message || 'Could not load leaderboard', 'error');
     } finally {
       setLoading(false);
     }
-  }, [period, scope, selectedRoomId, today, toast]);
+  }, [user?.id, period, scope, selectedRoomId, rooms, friends, today, toast]);
 
   useEffect(() => {
     loadMeta();
@@ -130,11 +252,29 @@ export function FriendsPage() {
     if (!friendEmail.trim()) return;
     setAddingFriend(true);
     try {
-      const res = await api.post('/friends/add', { email: friendEmail.trim() });
-      toast(res.message || 'Friend added!');
+      const { data: matches, error: findErr } = await supabase.rpc('find_user_by_email', {
+        search_email: friendEmail.trim(),
+      });
+      if (findErr) throw findErr;
+      const match = matches?.[0];
+      if (!match) {
+        toast('No StudyFlow user found with that email yet.', 'error');
+        return;
+      }
+      if (match.id === user.id) {
+        toast('You are already on your own leaderboard!', 'error');
+        return;
+      }
+
+      const { error: insErr } = await supabase.from('friendships').insert({
+        user_id: user.id,
+        friend_id: match.id,
+      });
+      if (insErr && !insErr.message.includes('duplicate')) throw insErr;
+
+      toast(`Added ${match.name} to your friends!`);
       setFriendEmail('');
       await loadMeta();
-      loadLeaderboard();
     } catch (err) {
       toast(err.message || 'Could not add friend', 'error');
     } finally {
@@ -144,10 +284,14 @@ export function FriendsPage() {
 
   const handleRemoveFriend = async (friendId, name) => {
     try {
-      await api.del(`/friends/${friendId}`);
+      await supabase
+        .from('friendships')
+        .delete()
+        .or(
+          `and(user_id.eq.${user.id},friend_id.eq.${friendId}),and(user_id.eq.${friendId},friend_id.eq.${user.id})`
+        );
       toast(`Removed ${name} from friends`);
       await loadMeta();
-      loadLeaderboard();
     } catch (err) {
       toast(err.message || 'Could not remove friend', 'error');
     }
@@ -157,12 +301,29 @@ export function FriendsPage() {
     e.preventDefault();
     if (!newRoomName.trim()) return;
     try {
-      const res = await api.post('/friends/rooms', { name: newRoomName.trim() });
-      toast(`Created "${res.room.name}" — Invite code: ${res.room.invite_code}`);
+      const invite_code = generateInviteCode();
+      const { data: room, error: rErr } = await supabase
+        .from('study_rooms')
+        .insert({
+          name: newRoomName.trim(),
+          invite_code,
+          owner_id: user.id,
+        })
+        .select()
+        .single();
+      if (rErr) throw rErr;
+
+      const { error: mErr } = await supabase.from('study_room_members').insert({
+        room_id: room.id,
+        user_id: user.id,
+      });
+      if (mErr) throw mErr;
+
+      toast(`Created "${room.name}" — Invite code: ${room.invite_code}`);
       setNewRoomName('');
       setCreateRoomOpen(false);
       await loadMeta();
-      setSelectedRoomId(res.room.id);
+      setSelectedRoomId(room.id);
       setScope('room');
     } catch (err) {
       toast(err.message || 'Could not create room', 'error');
@@ -173,12 +334,27 @@ export function FriendsPage() {
     e.preventDefault();
     if (!joinCode.trim()) return;
     try {
-      const res = await api.post('/friends/rooms/join', { invite_code: joinCode.trim() });
-      toast(`Joined "${res.room.name}"!`);
+      const { data: room, error: rErr } = await supabase
+        .from('study_rooms')
+        .select('*')
+        .eq('invite_code', joinCode.trim().toUpperCase())
+        .single();
+      if (rErr || !room) {
+        toast('Invalid invite code. Please check and try again.', 'error');
+        return;
+      }
+
+      const { error: mErr } = await supabase.from('study_room_members').insert({
+        room_id: room.id,
+        user_id: user.id,
+      });
+      if (mErr && !mErr.message.includes('duplicate')) throw mErr;
+
+      toast(`Joined "${room.name}"!`);
       setJoinCode('');
       setJoinRoomOpen(false);
       await loadMeta();
-      setSelectedRoomId(res.room.id);
+      setSelectedRoomId(room.id);
       setScope('room');
     } catch (err) {
       toast(err.message || 'Could not join room', 'error');
@@ -188,10 +364,14 @@ export function FriendsPage() {
   const handleLeaveOrDeleteRoom = async (room) => {
     try {
       if (room.isOwner) {
-        await api.del(`/friends/rooms/${room.id}`);
+        await supabase.from('study_rooms').delete().eq('id', room.id);
         toast(`Deleted room "${room.name}"`);
       } else {
-        await api.post(`/friends/rooms/${room.id}/leave`);
+        await supabase
+          .from('study_room_members')
+          .delete()
+          .eq('room_id', room.id)
+          .eq('user_id', user.id);
         toast(`Left room "${room.name}"`);
       }
       await loadMeta();
@@ -244,7 +424,6 @@ export function FriendsPage() {
 
       {/* Controls: Period & Scope */}
       <div className="rounded-2xl bg-white border border-slate-200 p-3 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        {/* Scope Tabs */}
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
@@ -278,7 +457,6 @@ export function FriendsPage() {
           ))}
         </div>
 
-        {/* Period Switcher */}
         <div className="inline-flex self-start md:self-auto rounded-xl border border-slate-200 bg-slate-100 p-0.5" role="tablist">
           {[
             { id: 'weekly', label: 'Weekly' },
@@ -389,7 +567,7 @@ export function FriendsPage() {
                     />
                     <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
                       <span>
-                        {entry.focusSessions} focus session{entry.focusSessions === 1 ? '' : 's'} ·{' '}
+                        {entry.focusSessions} session{entry.focusSessions === 1 ? '' : 's'} ·{' '}
                         {entry.tasksCompleted} tasks
                       </span>
                       <span>
@@ -409,7 +587,6 @@ export function FriendsPage() {
 
         {/* Right Panel: Study Rooms & Add Friend */}
         <div className="space-y-4">
-          {/* Study Rooms */}
           <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-900">Your Study Rooms</h2>
@@ -428,10 +605,7 @@ export function FriendsPage() {
             ) : (
               <ul className="space-y-2.5">
                 {rooms.map((r) => (
-                  <li
-                    key={r.id}
-                    className="rounded-xl border border-slate-200 p-3 space-y-2"
-                  >
+                  <li key={r.id} className="rounded-xl border border-slate-200 p-3 space-y-2">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-slate-900 truncate">{r.name}</p>
@@ -476,7 +650,6 @@ export function FriendsPage() {
             )}
           </section>
 
-          {/* Add Friend by Email */}
           <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3">
             <div className="flex items-center gap-2">
               <UserPlus className="h-4 w-4 text-teal-700" />
@@ -576,7 +749,7 @@ export function FriendsPage() {
       <Modal
         open={joinRoomOpen}
         title="Join a Study Room"
-        subtitle="Enter an invite code shared by a friend (try SF-DEMO26)."
+        subtitle="Enter an invite code shared by a friend (e.g., SF-XXXXXX)."
         onClose={() => setJoinRoomOpen(false)}
       >
         <form onSubmit={handleJoinRoom} className="space-y-4">
